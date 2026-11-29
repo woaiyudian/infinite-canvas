@@ -689,6 +689,8 @@ function captureVideoSnap(node){
   try{
     cc.drawImage(v,0,0);
     node.videoSnap=c;
+    // 缓存 base64，避免每次保存项目都重新编码（视频多时编码非常耗时）
+    try{node._snapB64=c.toDataURL('image/jpeg',0.82);}catch(e){node._snapB64=null;}
     draw();
     // 有了快照后延迟保存项目（防抖），刷新后立即有缩略图
     if(_snapSaveTimer)clearTimeout(_snapSaveTimer);
@@ -713,7 +715,10 @@ function destroyVideo(node){
   node.videoEl=null;node.videoSnap=null;node.videoPlaying=false;
 }
 function serializeEdges(){
-  return edges.map(e=>({a:nodes.indexOf(e.a),b:nodes.indexOf(e.b)})).filter(e=>e.a>=0&&e.b>=0);
+  // 用 Map 建索引，避免 indexOf 在大画布下的 O(n²) 开销
+  const idx=new Map();
+  nodes.forEach((n,i)=>idx.set(n,i));
+  return edges.map(e=>({a:idx.has(e.a)?idx.get(e.a):-1,b:idx.has(e.b)?idx.get(e.b):-1})).filter(e=>e.a>=0&&e.b>=0);
 }
 function deserializeEdges(list,nodesArr){
   return (list||[]).map(e=>{
@@ -740,20 +745,27 @@ function serializeNodes(nodesArr){
       if(k==='_genState')continue; // 生成中运行时状态，不保存
       if(k==='_restoredFrom')continue; // 临时引用，不保存
       if(k==='_objectUrl')continue; // Blob URL，刷新后失效，由 rehydrateFile 重建
+      if(k==='_snapB64')continue; // 快照 base64 缓存，单独处理
       if(k==='_fitted'){out[k]=v;continue;}
       if(typeof v==='object'&&!(v instanceof Array)&&v.tagName)continue; // 其他 DOM 元素
       out[k]=v;
     }
     // 编译视频快照画布 → base64（保存画面内容，恢复后立即显示）
-    if(n.videoSnap&&n.videoSnap.getContext&&n.videoSnap.width>0){
-      try{out._videoSnapB64=n.videoSnap.toDataURL('image/jpeg',0.82);}catch(e){}
+    // 优先用缓存，避免每次保存都重新编码
+    if(n._snapB64){out._videoSnapB64=n._snapB64;}
+    else if(n.videoSnap&&n.videoSnap.getContext&&n.videoSnap.width>0){
+      try{
+        n._snapB64=n.videoSnap.toDataURL('image/jpeg',0.82);
+        out._videoSnapB64=n._snapB64;
+      }catch(e){}
     }
     return out;
   });
 }
 // 节点反序列化：把 base64 等"编译后"的数据还原回画布/运行时对象
 function deserializeNodes(nodesArr){
-  return (nodesArr||[]).map(n=>{
+  return (nodesArr||[]).map(src=>{
+    const n=Object.assign({},src); // 浅拷贝，避免修改缓存里的项目原始数据
     n.videoEl=null;n.audioEl=null;n.videoPlaying=false;
     // 编译回：base64 → 画布元素，作为视频快照立即显示
     if(n._videoSnapB64){
@@ -777,6 +789,8 @@ function deserializeNodes(nodesArr){
           n.videoSnap=c;
         }
       }catch(e){n.videoSnap=null;}
+      // 保留缓存的 base64，后续保存无需重新编码
+      n._snapB64=n._videoSnapB64;
       delete n._videoSnapB64;
     }else{
       n.videoSnap=null;
@@ -784,9 +798,24 @@ function deserializeNodes(nodesArr){
     return n;
   });
 }
+// 项目数据内存缓存：避免每次保存都 JSON.parse 整份（含素材 base64 时非常大）
+let _projCache=null;
+let _projCacheValid=false;
 function loadProjects(){
-  try{return JSON.parse(localStorage.getItem('pavo_projects')||'{}')}catch{return {}}
+  if(_projCacheValid&&_projCache)return _projCache;
+  try{_projCache=JSON.parse(localStorage.getItem('pavo_projects')||'{}');}
+  catch(e){_projCache={};}
+  _projCacheValid=true;
+  return _projCache;
 }
+function persistProjects(p){
+  try{localStorage.setItem('pavo_projects',JSON.stringify(p));}catch(e){}
+  _projCache=p;_projCacheValid=true;
+}
+// 其它标签页修改了数据时，让缓存失效
+window.addEventListener('storage',e=>{
+  if(e.key==='pavo_projects'||e.key===null)_projCacheValid=false;
+});
 function doSaveProjects(){
   const p=loadProjects();
   // 保留项目原有属性（name等），只更新节点和视图数据
@@ -794,7 +823,7 @@ function doSaveProjects(){
     nodes:serializeNodes(nodes),edges:serializeEdges(),
     camX,camY,zoom,updated:Date.now()
   });
-  try{localStorage.setItem('pavo_projects',JSON.stringify(p));}catch(e){}
+  persistProjects(p);
   scheduleSync();
 }
 function saveProjects(){
@@ -965,7 +994,7 @@ function newProject(){
   const id='proj_'+Date.now();
   const p=loadProjects();
   p[id]={nodes:[],edges:[],camX:0,camY:0,zoom:1,updated:Date.now()};
-  localStorage.setItem('pavo_projects',JSON.stringify(p));
+  persistProjects(p);
   scheduleSync();
   loadProject(id);
 }
@@ -974,7 +1003,7 @@ function delProject(id){
   const p=loadProjects();
   const gone=p[id];
   delete p[id];
-  localStorage.setItem('pavo_projects',JSON.stringify(p));
+  persistProjects(p);
   if(syncHandle&&gone){
     try{syncHandle.removeEntry(syncFileName(gone,id)).catch(()=>{});}catch(e){}
   }
@@ -998,7 +1027,7 @@ function refreshTopBar(){
       if(nn!==null){
         p[id].name=nn;
         p[id].updated=Date.now();
-        localStorage.setItem('pavo_projects',JSON.stringify(p));
+        persistProjects(p);
         // 名字变了：先删旧名备份，随后自动写入新名备份
         if(syncHandle&&oldNm!==syncFileName(p[id],id)){
           try{syncHandle.removeEntry(oldNm).catch(()=>{});}catch(e){}
@@ -1695,7 +1724,7 @@ async function recoverApply(rec,mode){
     msg='已恢复为新项目：'+name;
     loadId=id;
   }
-  localStorage.setItem('pavo_projects',JSON.stringify(p));
+  persistProjects(p);
   refreshTopBar();
   scheduleSync();
   loadProject(loadId);
@@ -1769,7 +1798,7 @@ async function recoverFileInput(ev){
     }catch(e){toast('跳过 '+f.name+'：解析失败');}
   }
   if(added){
-    localStorage.setItem('pavo_projects',JSON.stringify(p));
+    persistProjects(p);
     refreshTopBar();
     const ids=Object.keys(p);
     loadProject(ids[ids.length-1]);
@@ -1910,7 +1939,7 @@ async function restoreHistoryVersion(fileName,projName,timeStr){
     const p=loadProjects();
     const isNew=!p[projId];
     p[projId]=Object.assign({},rec,{projectId:undefined,_files:undefined,name:rec.name||projName});
-    localStorage.setItem('pavo_projects',JSON.stringify(p));
+    persistProjects(p);
     refreshTopBar();
     scheduleSync();
     loadProject(projId);
@@ -3750,18 +3779,40 @@ function edgeCurve(a,b){
   };
 }
 // 卡片左右两侧的小圆点：连线的引出接口
-function drawPorts(n){
-  const R=5,col='#7c3aed';
-  [{x:n.x,y:n.y+n.h/2},{x:n.x+n.w,y:n.y+n.h/2}].forEach(p=>{
-    const hot=portDrag&&portDrag.node===n&&Math.hypot(p.x-portDrag.pos.x,p.y-portDrag.pos.y)<2;
-    ctx.beginPath();
-    ctx.arc(p.x,p.y,hot?R+2.5:R,0,Math.PI*2);
-    ctx.fillStyle=hot?'#a78bfa':col;
-    ctx.fill();
-    ctx.lineWidth=1.5/zoom;
-    ctx.strokeStyle='#0a0b10';
-    ctx.stroke();
-  });
+// 批量绘制端口：一次 fill + 一次 stroke，避免逐点多次绘制调用
+function drawPorts(list){
+  if(!list||!list.length)return;
+  const R=5;
+  ctx.beginPath();
+  for(const n of list){
+    const cy=n.y+n.h/2;
+    const ps=[[n.x,cy],[n.x+n.w,cy]];
+    for(const p of ps){
+      const hot=portDrag&&portDrag.node===n&&Math.hypot(p[0]-portDrag.pos.x,p[1]-portDrag.pos.y)<2;
+      if(hot)continue;
+      ctx.moveTo(p[0]+R,p[1]);
+      ctx.arc(p[0],p[1],R,0,Math.PI*2);
+    }
+  }
+  ctx.fillStyle='#7c3aed';
+  ctx.fill();
+  ctx.lineWidth=1.5/zoom;
+  ctx.strokeStyle='#0a0b10';
+  ctx.stroke();
+  // 拖动中的高亮端口单独绘制
+  if(portDrag){
+    const n=portDrag.node;
+    if(list.indexOf(n)>-1){
+      const cy=n.y+n.h/2;
+      for(const p of [[n.x,cy],[n.x+n.w,cy]]){
+        if(Math.hypot(p[0]-portDrag.pos.x,p[1]-portDrag.pos.y)>=2)continue;
+        ctx.beginPath();
+        ctx.arc(p[0],p[1],R+2.5,0,Math.PI*2);
+        ctx.fillStyle='#a78bfa';ctx.fill();
+        ctx.lineWidth=1.5/zoom;ctx.strokeStyle='#0a0b10';ctx.stroke();
+      }
+    }
+  }
 }
 // 弯曲虚线，带流动动画（在相机变换下按世界坐标绘制）
 function drawEdge(a,b,o){
@@ -3875,6 +3926,30 @@ function deleteEdge(e){
   saveProjects();draw();
   toast('连线已删除');
 }
+// ---- 渲染性能：文本布局缓存（避免每帧 measureText）----
+const textLayoutCache=new Map();  // id -> {key, lines}
+const titleLayoutCache=new Map(); // id -> {key, text, w}
+function getTextLines(n){
+  const key=n.text+'|'+n.w;
+  let c=textLayoutCache.get(n.id);
+  if(!c||c.key!==key){
+    if(textLayoutCache.size>3000)textLayoutCache.clear();
+    c={key,lines:wrapText(n.text,n.w-20)};
+    textLayoutCache.set(n.id,c);
+  }
+  return c.lines;
+}
+function getTitleLayout(n){
+  const key=(n.title||'')+'|'+n.w;
+  let c=titleLayoutCache.get(n.id);
+  if(!c||c.key!==key){
+    if(titleLayoutCache.size>3000)titleLayoutCache.clear();
+    const t=truncateText(n.title,n.w-20);
+    c={key,text:t,w:ctx.measureText(t).width};
+    titleLayoutCache.set(n.id,c);
+  }
+  return c;
+}
 function draw(){
   ctx.setTransform(1,0,0,1,0,0);
   ctx.fillStyle='#0a0b10';
@@ -3896,18 +3971,55 @@ function draw(){
   for(let x=x0;x<=x1;x+=gs){ctx.moveTo(x,vt);ctx.lineTo(x,vb);}
   for(let y=y0;y<=y1;y+=gs){ctx.moveTo(vl,y);ctx.lineTo(vr,y);}
   ctx.stroke();
-  const edgeFlow=(performance.now()/45)%13;
-  edges.forEach(e=>{
-    if(!e.a||!e.b)return;
-    const ap=edgeAnchors(e);
-    if(e===selectedEdge)drawEdge(ap.a,ap.b,{flow:-edgeFlow,color:'#f87171',width:3.5});
-    else drawEdge(ap.a,ap.b,{flow:-edgeFlow,color:'#ffffff'});
-  })
-  nodes.forEach(n=>{
+  // 视口裁剪范围（世界坐标，含边距）
+  const cullM=160/zoom;
+  const cL=vl-cullM,cT=vt-cullM,cR=vr+cullM,cB=vb+cullM;
+  // 只处理可见节点，元素很多时避免全量绘制
+  const vNodes=[];
+  for(let i=0;i<nodes.length;i++){
+    const n=nodes[i];
+    if(n.x+n.w<cL||n.x>cR||n.y+n.h<cT||n.y>cB)continue;
+    vNodes.push(n);
+  }
+  // 连线过多时关闭流动动画，减少每帧重绘
+  const flowOn=edges.length<=80;
+  const edgeFlow=flowOn?((performance.now()/45)%13):0;
+  // 普通连线合并成一条路径批量描边（大量连线时大幅减少绘制调用）
+  if(edges.length){
+    ctx.save();
+    ctx.strokeStyle='#ffffff';
+    ctx.lineWidth=1.2/zoom;
+    ctx.lineCap='round';
+    if(flowOn){ctx.setLineDash([7/zoom,6/zoom]);ctx.lineDashOffset=-edgeFlow/zoom;}
+    ctx.beginPath();
+    let drewEdge=false;
+    for(const e of edges){
+      if(!e.a||!e.b||e===selectedEdge)continue;
+      const A=e.a,B=e.b;
+      // 两端都在视口外且不可能相交时跳过
+      if((A.x+A.w<cL&&B.x+B.w<cL)||(A.x>cR&&B.x>cR))continue;
+      if((A.y+A.h<cT&&B.y+B.h<cT)||(A.y>cB&&B.y>cB))continue;
+      const ap=edgeAnchors(e),c=edgeCurve(ap.a,ap.b);
+      ctx.moveTo(ap.a.x,ap.a.y);
+      ctx.bezierCurveTo(c.c1.x,c.c1.y,c.c2.x,c.c2.y,ap.b.x,ap.b.y);
+      drewEdge=true;
+    }
+    if(drewEdge)ctx.stroke();
+    ctx.restore();
+    // 选中的连线单独绘制（高亮、更粗）
+    if(selectedEdge&&selectedEdge.a&&selectedEdge.b){
+      const ap=edgeAnchors(selectedEdge);
+      drawEdge(ap.a,ap.b,{flow:-edgeFlow,color:'#f87171',width:3.5});
+    }
+  }
+  for(const n of vNodes){
     ctx.fillStyle='#1c2030';
     roundRect(n.x,n.y,n.w,n.h,10);
     ctx.fill();
     const isSel=selectedNodes.has(n);
+    const screenW=n.w*zoom;
+    // 缩小到一定程度时省略细节，显著降低大量卡片时的绘制开销
+    const showDetail=screenW>=54;
     let mediaEl=null;
     let loadingText=null;
     if(n.type==='img'&&n.src){
@@ -3919,13 +4031,14 @@ function draw(){
       if(im.complete&&im.naturalWidth>0){
         if(!n._fitted){fitNodeByAspect(n,im.naturalWidth,im.naturalHeight);n._fitted=true;}
         mediaEl=im;
-      }else if(!im.complete){
+      }else if(!im.complete&&showDetail){
         loadingText='⏳ 图片加载中…';
       }
     }else if(n.isVideo){
-      mediaEl=(n.videoEl&&n.videoEl.readyState>=2)?n.videoEl:n.videoSnap;
-      // 视频加载中但还没有画面时，显示加载占位
-      if(!mediaEl&&n.videoEl&&n.src){
+      // 大尺寸优先用实时视频，小尺寸优先用快照（视频纹理上传开销高）
+      if(n.videoEl&&n.videoEl.readyState>=2&&screenW>=90)mediaEl=n.videoEl;
+      else mediaEl=n.videoSnap||((n.videoEl&&n.videoEl.readyState>=2)?n.videoEl:null);
+      if(!mediaEl&&n.videoEl&&n.src&&showDetail){
         loadingText='⏳ 视频加载中…';
       }
     }
@@ -3943,14 +4056,14 @@ function draw(){
       ctx.textAlign='left';
       ctx.restore();
     }
-    if(mediaEl){
+    if(mediaEl&&screenW>=16){
       ctx.save();
       roundRect(n.x,n.y,n.w,n.h,10);
       ctx.clip();
       drawCover(mediaEl,n);
       ctx.restore();
     }
-    if((n.type==='audio'||n.type==='doc')&&n._fileId&&!mediaEl){
+    if((n.type==='audio'||n.type==='doc')&&n._fileId&&!mediaEl&&showDetail){
       ctx.fillStyle=n.type==='audio'?'#34d399':(n.type==='doc'?'#60a5fa':'#e2c98f');
       ctx.font='30px system-ui';
       ctx.fillText(kindIcon[n.type]||'📄',n.x+14,n.y+60);
@@ -3960,30 +4073,29 @@ function draw(){
       const meta=(n.fileSize?fmtSize(n.fileSize):'')+act;
       ctx.fillText(truncateText(meta,n.w-28),n.x+14,n.y+84);
     }
-    if(n.type==='text'&&n.text){
+    if(n.type==='text'&&n.text&&showDetail){
       ctx.fillStyle="#cdd5e1";
       ctx.font="12px system-ui";
       const maxW=n.w-20;
-      const lines=wrapText(n.text,maxW);
+      const lines=getTextLines(n);
       const lineH=16;
       const maxLines=Math.max(1,Math.floor((n.h-50)/lineH));
-      const showLines=lines.slice(0,maxLines);
-      if(lines.length>maxLines){
-        showLines[maxLines-1]=truncateText(lines[maxLines-1],maxW);
-      }
-      showLines.forEach((line,i)=>{
+      const nShow=Math.min(lines.length,maxLines);
+      for(let i=0;i<nShow;i++){
+        let line=lines[i];
+        if(i===nShow-1&&lines.length>maxLines)line=truncateText(line,maxW);
         ctx.fillText(line,n.x+10,n.y+44+i*lineH);
-      });
+      }
     }
-    ctx.font='12px system-ui';
-    const titleMaxW=n.w-20;
-    const titleText=truncateText(n.title,titleMaxW);
-    const tw=ctx.measureText(titleText).width;
-    ctx.fillStyle='rgba(10,11,16,.62)';
-    roundRect(n.x+6,n.y+6,Math.min(tw+14,n.w-12),20,6);
-    ctx.fill();
-    ctx.fillStyle='#fff';
-    ctx.fillText(titleText,n.x+13,n.y+20);
+    if(showDetail){
+      ctx.font='12px system-ui';
+      const tl=getTitleLayout(n);
+      ctx.fillStyle='rgba(10,11,16,.62)';
+      roundRect(n.x+6,n.y+6,Math.min(tl.w+14,n.w-12),20,6);
+      ctx.fill();
+      ctx.fillStyle='#fff';
+      ctx.fillText(tl.text,n.x+13,n.y+20);
+    }
     // 生成中状态遮罩
     if(n._genState){
       ctx.save();
@@ -4031,7 +4143,7 @@ function draw(){
     ctx.lineWidth=(isSel?(lastSelected===n?3:2):2)/zoom;
     roundRect(n.x,n.y,n.w,n.h,10);
     ctx.stroke();
-    if(marquee&&marquee.active&&marquee.hits&&marquee.hits.indexOf(n)>-1){
+    if(marquee&&marquee.active&&marquee.hits&&marquee.hits.has(n)){
       ctx.strokeStyle='#a78bfa';
       ctx.lineWidth=2/zoom;
       ctx.setLineDash([6/zoom,4/zoom]);
@@ -4039,8 +4151,13 @@ function draw(){
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  })
-  nodes.forEach(n=>drawPorts(n));
+  }
+  // 连线端口：只画可见节点；缩放过小时只画选中节点，减少绘制量
+  const portNodes=[];
+  for(const n of vNodes){
+    if(n.w*zoom>=28||selectedNodes.has(n))portNodes.push(n);
+  }
+  drawPorts(portNodes);
   if(portDrag){
     const tgt=hitNode({x:portDrag.mx,y:portDrag.my});
     const b=(tgt&&tgt!==portDrag.node)?edgeAnchors({a:portDrag.node,b:tgt}).b:{x:portDrag.mx,y:portDrag.my};
@@ -4117,11 +4234,14 @@ function drawMinimap(){
   const sx=v=>nd.left+(v-nb.x0)/(nb.x1-nb.x0)*nd.w;
   const sy=v=>nd.top+(v-nb.y0)/(nb.y1-nb.y0)*nd.h;
   ctx.fillStyle='#444b66';
-  nodes.forEach(n=>{
-    ctx.fillRect(sx(n.x),sy(n.y),
+  // 单次路径 + 单次填充，大量节点时显著加快迷你图绘制
+  ctx.beginPath();
+  for(const n of nodes){
+    ctx.rect(sx(n.x),sy(n.y),
       Math.max(2,sx(n.x+n.w)-sx(n.x)),
       Math.max(2,sy(n.y+n.h)-sy(n.y)));
-  });
+  }
+  ctx.fill();
   ctx.strokeStyle='#7c3aed';
   ctx.lineWidth=1.5;
   ctx.strokeRect(sx(-camX/zoom),sy(-camY/zoom),
@@ -4141,7 +4261,15 @@ function navSetView(px,py){
 }
 function startLoop(){
   if(rafId)return;
-  const loop=()=>{draw();rafId=requestAnimationFrame(loop);};
+  let last=0;
+  const loop=t=>{
+    rafId=requestAnimationFrame(loop);
+    // 元素较多时把帧率限制在约 30fps，避免持续满帧渲染造成卡顿
+    const heavy=nodes.length>120||edges.length>150;
+    if(heavy&&t-last<32)return;
+    last=t;
+    draw();
+  };
   rafId=requestAnimationFrame(loop);
 }
 
@@ -4198,7 +4326,7 @@ cv.addEventListener('mousedown',e=>{
     draw();
     return;
   }
-  marquee={x0:sp.x,y0:sp.y,x1:sp.x,y1:sp.y,additive:e.shiftKey,active:false,hits:[]};
+  marquee={x0:sp.x,y0:sp.y,x1:sp.x,y1:sp.y,additive:e.shiftKey,active:false,hits:new Set()};
   if(!e.shiftKey)setSelection([]);
   pressInfo={x:sp.x,y:sp.y,world:m,moved:false};
   draw();
@@ -4214,7 +4342,7 @@ cv.addEventListener('mousemove',e=>{
     if(pressInfo.moved){
       const dx=m.x-pressInfo.world.x,dy=m.y-pressInfo.world.y;
       dragNodes.forEach(d=>{d.n.x=d.ox+dx;d.n.y=d.oy+dy;});
-      scheduleSave();
+      // 拖动过程中不写盘（存储大时会造成卡顿），松手时统一保存
     }
     return;
   }
@@ -4231,7 +4359,7 @@ cv.addEventListener('mousemove',e=>{
       const a=world(Math.min(marquee.x0,marquee.x1),Math.min(marquee.y0,marquee.y1));
       const b=world(Math.max(marquee.x0,marquee.x1),Math.max(marquee.y0,marquee.y1));
       const box={x:a.x,y:a.y,w:b.x-a.x,h:b.y-a.y};
-      marquee.hits=nodes.filter(n=>rectsIntersect(n,box));
+      marquee.hits=new Set(nodes.filter(n=>rectsIntersect(n,box)));
     }
     return;
   }
