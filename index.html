@@ -666,10 +666,9 @@ function selectAll(){
 }
 
 function sleepVideo(node){
-  if(!node.isVideo||!node.videoEl)return;
-  captureVideoSnap(node);
-  node.videoEl.pause();
-  node.videoEl.src='';
+  if(!node.isVideo)return;
+  captureVideoSnap(node);   // 内部抓到首帧后会释放 videoEl
+  releaseVideoEl(node);     // 兜底：没抓到帧时也释放
   node.videoPlaying=false;
   if(activeVideoNode===node)activeVideoNode=null;
 }
@@ -685,21 +684,34 @@ let _snapSaveTimer=null;
 function captureVideoSnap(node){
   if(!node.videoEl)return;
   const v=node.videoEl;
-  if(v.readyState<2)return;
+  if(v.readyState<2||!v.videoWidth)return;
+  // 缩略图按最大 360px 保存，减少显存/内存占用与每帧绘制开销
+  const maxDim=360;
+  const sc=Math.min(1,maxDim/Math.max(v.videoWidth,v.videoHeight));
   const c=document.createElement('canvas');
-  c.width=v.videoWidth;
-  c.height=v.videoHeight;
+  c.width=Math.max(1,Math.round(v.videoWidth*sc));
+  c.height=Math.max(1,Math.round(v.videoHeight*sc));
   const cc=c.getContext('2d');
   try{
-    cc.drawImage(v,0,0);
+    cc.drawImage(v,0,0,c.width,c.height);
     node.videoSnap=c;
     // 缓存 base64，避免每次保存项目都重新编码（视频多时编码非常耗时）
     try{node._snapB64=c.toDataURL('image/jpeg',0.82);}catch(e){node._snapB64=null;}
+    // 关键：抓到首帧后释放 video 元素，避免大量视频在后台持续解码/缓冲
+    releaseVideoEl(node);
     draw();
     // 有了快照后延迟保存项目（防抖），刷新后立即有缩略图
     if(_snapSaveTimer)clearTimeout(_snapSaveTimer);
     _snapSaveTimer=setTimeout(()=>{saveProjects();_snapSaveTimer=null;},1000);
   }catch(e){}
+}
+// 释放 video 元素（保留快照与 _objectUrl，需要时可用 ensureVideoEl 重建）
+function releaseVideoEl(node){
+  const v=node.videoEl;
+  if(!v)return;
+  try{v.pause();}catch(e){}
+  try{v.removeAttribute('src');v.load();}catch(e){}
+  node.videoEl=null;
 }
 function ensureVideoEl(n){
   if(n.isVideo&&n._objectUrl&&(!n.videoEl||typeof n.videoEl.pause!=='function')){
@@ -737,7 +749,9 @@ function deserializeEdges(list,nodesArr){
   }).filter(e=>e&&e.a&&e.b);
 }
 // 节点序列化：把不可直接 JSON 化的内容（如画布快照）"编译"成字符串，保存时不丢内容
-function serializeNodes(nodesArr){
+// includeSnap=false 时不写视频快照 base64（本地 localStorage 用，体积可小一个数量级）
+function serializeNodes(nodesArr,includeSnap){
+  const withSnap=includeSnap!==false;
   return (nodesArr||[]).map(n=>{
     const out={};
     // 拷贝所有可序列化属性，跳过 DOM 元素和运行时状态
@@ -756,12 +770,14 @@ function serializeNodes(nodesArr){
     }
     // 编译视频快照画布 → base64（保存画面内容，恢复后立即显示）
     // 优先用缓存，避免每次保存都重新编码
-    if(n._snapB64){out._videoSnapB64=n._snapB64;}
-    else if(n.videoSnap&&n.videoSnap.getContext&&n.videoSnap.width>0){
-      try{
-        n._snapB64=n.videoSnap.toDataURL('image/jpeg',0.82);
-        out._videoSnapB64=n._snapB64;
-      }catch(e){}
+    if(withSnap){
+      if(n._snapB64){out._videoSnapB64=n._snapB64;}
+      else if(n.videoSnap&&n.videoSnap.getContext&&n.videoSnap.width>0){
+        try{
+          n._snapB64=n.videoSnap.toDataURL('image/jpeg',0.82);
+          out._videoSnapB64=n._snapB64;
+        }catch(e){}
+      }
     }
     return out;
   });
@@ -813,8 +829,44 @@ function loadProjects(){
   return _projCache;
 }
 function persistProjects(p){
-  try{localStorage.setItem('pavo_projects',JSON.stringify(p));}catch(e){}
+  try{
+    localStorage.setItem('pavo_projects',JSON.stringify(p));
+  }catch(e){
+    // 多半是超出 localStorage 配额：清掉历史遗留的快照 base64 后重试一次
+    try{
+      let changed=false;
+      for(const id in p){
+        const ns=p[id]&&p[id].nodes;
+        if(!Array.isArray(ns))continue;
+        for(const n of ns){if(n&&n._videoSnapB64){delete n._videoSnapB64;changed=true;}}
+      }
+      localStorage.setItem('pavo_projects',JSON.stringify(p));
+      if(changed)console.warn('localStorage 超限，已清理视频快照缓存后重试');
+    }catch(e2){
+      console.warn('保存到 localStorage 失败',e2&&e2.name);
+    }
+  }
   _projCache=p;_projCacheValid=true;
+}
+// 旧版本把视频快照 base64 写进了 localStorage，体积可能达到几 MB
+// 这里在启动时清理一次，避免每次保存都序列化超大字符串造成卡顿
+function purgeLegacySnaps(){
+  try{
+    const raw=localStorage.getItem('pavo_projects');
+    if(!raw||raw.length<1.5*1024*1024)return;
+    const p=JSON.parse(raw);
+    let changed=false;
+    for(const id in p){
+      const ns=p[id]&&p[id].nodes;
+      if(!Array.isArray(ns))continue;
+      for(const n of ns){if(n&&n._videoSnapB64){delete n._videoSnapB64;changed=true;}}
+    }
+    if(changed){
+      localStorage.setItem('pavo_projects',JSON.stringify(p));
+      _projCache=p;_projCacheValid=true;
+      console.log('已清理历史视频快照缓存，缩小本地存储体积');
+    }
+  }catch(e){}
 }
 // 其它标签页修改了数据时，让缓存失效
 window.addEventListener('storage',e=>{
@@ -823,8 +875,9 @@ window.addEventListener('storage',e=>{
 function doSaveProjects(){
   const p=loadProjects();
   // 保留项目原有属性（name等），只更新节点和视图数据
+  // 本地保存不写视频快照 base64（视频本体在 IndexedDB，恢复时会重新抓帧），避免每次保存都写几 MB
   p[currentProjectId]=Object.assign({},p[currentProjectId]||{},{
-    nodes:serializeNodes(nodes),edges:serializeEdges(),
+    nodes:serializeNodes(nodes,false),edges:serializeEdges(),
     camX,camY,zoom,updated:Date.now()
   });
   persistProjects(p);
@@ -841,6 +894,8 @@ function scheduleSave(){
 }
 function loadProject(id){
   nodes.forEach(n=>destroyVideo(n));
+  // 切换项目时清空图片解码缓存，避免多项目累积占用内存
+  for(const k in imgCache)delete imgCache[k];
   activeVideoNode=null;
   connectPendingNode=null;
   setSelection([]);
@@ -1495,7 +1550,7 @@ function syncFileName(proj,id,allNames){
   if(allNames&&allNames.get(fn)&&allNames.get(fn)!==id)fn=nm+'_'+String(id).slice(-6)+'.json';
   return fn;
 }
-async function writeAllToFolder(p){
+async function writeAllToFolder(p,force){
   if(!syncHandle)return 0;
   const allNames=new Map();
   Object.keys(p).forEach(id=>{
@@ -1503,7 +1558,9 @@ async function writeAllToFolder(p){
     const base=String(nm).replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.json';
     if(!allNames.has(base))allNames.set(base,id);
   });
-  let n=0,bigWarned=0,missTotal=0,failCount=0;
+  let n=0,bigWarned=0,missTotal=0,failCount=0,skipped=0;
+  // 记录每个项目上次成功备份时的 updated，未变化则跳过（避免每次自动备份都重嵌所有素材）
+  const sigMap=writeAllToFolder._sig||(writeAllToFolder._sig={});
   const HISTORY_DIR='_history';
   const MAX_VERSIONS=20;
   // 原子写入：先写 .tmp 临时文件，成功后再替换正式文件
@@ -1545,6 +1602,8 @@ async function writeAllToFolder(p){
   }
   for(const id of Object.keys(p)){
     const proj=p[id];
+    // 自动备份时跳过未变化的项目，避免重复内嵌全部素材造成卡顿
+    if(!force&&sigMap[id]!=null&&proj&&proj.updated===sigMap[id]){skipped++;n++;continue;}
     try{
       const {files,bytes,missing}=await embedProjectFiles(proj);
       missTotal+=missing||0;
@@ -1556,7 +1615,7 @@ async function writeAllToFolder(p){
       const data=JSON.stringify(Object.assign({projectId:id},proj,{_files:files}));
       // 1. 写入主备份文件（原子写入，防损坏）
       const ok=await atomicWrite(syncHandle,fn,data);
-      if(ok)n++;
+      if(ok){n++;sigMap[id]=proj.updated;}
       // 2. 写入历史版本（带时间戳）
       try{
         const histDir=await syncHandle.getDirectoryHandle(HISTORY_DIR,{create:true});
@@ -1597,13 +1656,14 @@ async function trySync(manual){
       syncing=false;
       return;
     }
-    const p=loadProjects();
+    // 用浅拷贝，避免把带快照 base64 的备份数据写回内存缓存
+    const p=Object.assign({},loadProjects());
     // 关键：把内存中的实时画面并入待备份数据——自动保存被关闭时，
     // localStorage 里是旧版本，直接备份会丢刚才的编辑（卡片不全的根因之一）
     if(currentProjectId&&Array.isArray(nodes)){
       p[currentProjectId]=Object.assign({},p[currentProjectId]||{},{nodes:serializeNodes(nodes),edges:serializeEdges(),camX,camY,zoom,updated:Date.now()});
     }
-    const n=await writeAllToFolder(p);
+    const n=await writeAllToFolder(p,manual);
     if(n){SETTINGS.lastBackup=Date.now();try{localStorage.setItem('pavo_settings',JSON.stringify(SETTINGS));}catch(e){}}
     if(manual){
       const cur=p[currentProjectId];
@@ -1627,7 +1687,8 @@ function scheduleSync(){
   if(SETTINGS.autoBackup===false||SETTINGS.mode==='manual')return;
   if(SETTINGS.mode!=='now')return; // 周期模式由定时器负责
   clearTimeout(syncKickTimer);
-  syncKickTimer=setTimeout(()=>{trySync(false);},1500);
+  // 5 秒静默后才自动备份，避免连续编辑时反复做大文件写入
+  syncKickTimer=setTimeout(()=>{trySync(false);},5000);
 }
 async function pickSyncFolder(){
   try{
@@ -4284,17 +4345,18 @@ function startLoop(){
     // 有明确的变更需要立即重绘
     if(_dirtyFrame){_dirtyFrame=false;_lastPaint=t;draw();return;}
     // 是否有必须持续动画的内容（生成中遮罩、正在播放的视频、拖拽连线）
-    let busy=false;
+    let busy=false,hasMedia=false;
     for(let i=0;i<nodes.length;i++){
       const n=nodes[i];
+      if(n.type==='img'||n.isVideo)hasMedia=true;
       if(n._genState){busy=true;break;}
       if(n.isVideo&&n.videoEl&&!n.videoEl.paused&&!n.videoEl.ended&&n.videoEl.readyState>=2){busy=true;break;}
     }
     if(portDrag)busy=true;
-    if(busy){_lastPaint=t;draw();return;}
-    // 只有连线流动动画时，降到约 12fps，大幅降低空闲时的渲染占用
-    // 元素很多时干脆不做流动动画，空闲完全停绘
-    const flow=edges.length>0&&edges.length<=80&&nodes.length<=150;
+    // 有持续动画时限制在约 30fps，避免生成中/播放中一直满帧渲染
+    if(busy){if(t-_lastPaint>=33){_lastPaint=t;draw();}return;}
+    // 有图片/视频时不播放连线流动动画：媒体绘制开销大，避免空闲时持续重绘
+    const flow=edges.length>0&&edges.length<=80&&nodes.length<=150&&!hasMedia;
     if(flow&&t-_lastPaint>=80){_lastPaint=t;draw();}
     // 否则完全空闲，跳过本帧
   };
@@ -4703,16 +4765,22 @@ window.addEventListener('keyup',e=>{
 
 function syncCanvasSize(){
   const vv=window.visualViewport;
-  W=cv.width=Math.round(vv?vv.width:innerWidth);
-  H=cv.height=Math.round(vv?vv.height:innerHeight);
+  const nw=Math.round(vv?vv.width:innerWidth);
+  const nh=Math.round(vv?vv.height:innerHeight);
+  // 尺寸没变就不要重设 canvas.width（会清空并重新分配缓冲区，非常耗性能）
+  if(nw===W&&nh===H)return false;
+  W=cv.width=nw;H=cv.height=nh;
+  return true;
 }
-addEventListener('resize',()=>{syncCanvasSize();draw();});
+addEventListener('resize',()=>{if(syncCanvasSize())draw();});
 if(window.visualViewport){
-  window.visualViewport.addEventListener('resize',()=>{syncCanvasSize();draw();});
-  window.visualViewport.addEventListener('scroll',()=>{syncCanvasSize();draw();});
+  window.visualViewport.addEventListener('resize',()=>{if(syncCanvasSize())draw();});
+  window.visualViewport.addEventListener('scroll',()=>{if(syncCanvasSize())draw();});
 }
 
 (async function init(){
+  // 清理历史遗留：旧版本把视频快照 base64 写进了 localStorage，体积巨大导致保存卡顿
+  purgeLegacySnaps();
   // 离线状态监听
   window.addEventListener('online',updateOnlineStatus);
   window.addEventListener('offline',updateOnlineStatus);
