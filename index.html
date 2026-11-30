@@ -405,6 +405,10 @@ let ctxTarget=null;
 let currentProjectId=null;
 let activeVideoNode=null;
 let rafId=null;
+// 按需重绘：只有状态变化或需要动画时才画，避免空闲时持续满帧渲染
+let _dirtyFrame=true;
+let _lastPaint=0;
+function requestDraw(){_dirtyFrame=true;}
 let connectPendingNode=null;
 let portDrag=null;
 let navDown=false;
@@ -1391,6 +1395,7 @@ function zoomAt(factor,sx,sy){
   camX=px-wx*zoom;
   camY=py-wy*zoom;
   updateZoomText();
+  requestDraw();
 }
 function zoomIn(){zoomAt(1.1)}
 function zoomOut(){zoomAt(1/1.1)}
@@ -3782,16 +3787,16 @@ function edgeCurve(a,b){
 // 批量绘制端口：一次 fill + 一次 stroke，避免逐点多次绘制调用
 function drawPorts(list){
   if(!list||!list.length)return;
-  const R=5;
+  const R=5,PD=portDrag;
   ctx.beginPath();
   for(const n of list){
     const cy=n.y+n.h/2;
-    const ps=[[n.x,cy],[n.x+n.w,cy]];
-    for(const p of ps){
-      const hot=portDrag&&portDrag.node===n&&Math.hypot(p[0]-portDrag.pos.x,p[1]-portDrag.pos.y)<2;
-      if(hot)continue;
-      ctx.moveTo(p[0]+R,p[1]);
-      ctx.arc(p[0],p[1],R,0,Math.PI*2);
+    const x1=n.x,x2=n.x+n.w;
+    if(!(PD&&PD.node===n&&Math.hypot(x1-PD.pos.x,cy-PD.pos.y)<2)){
+      ctx.moveTo(x1+R,cy);ctx.arc(x1,cy,R,0,Math.PI*2);
+    }
+    if(!(PD&&PD.node===n&&Math.hypot(x2-PD.pos.x,cy-PD.pos.y)<2)){
+      ctx.moveTo(x2+R,cy);ctx.arc(x2,cy,R,0,Math.PI*2);
     }
   }
   ctx.fillStyle='#7c3aed';
@@ -3800,14 +3805,16 @@ function drawPorts(list){
   ctx.strokeStyle='#0a0b10';
   ctx.stroke();
   // 拖动中的高亮端口单独绘制
-  if(portDrag){
-    const n=portDrag.node;
+  if(PD){
+    const n=PD.node;
     if(list.indexOf(n)>-1){
       const cy=n.y+n.h/2;
-      for(const p of [[n.x,cy],[n.x+n.w,cy]]){
-        if(Math.hypot(p[0]-portDrag.pos.x,p[1]-portDrag.pos.y)>=2)continue;
+      const xs=[n.x,n.x+n.w];
+      for(let i=0;i<2;i++){
+        const x=xs[i];
+        if(Math.hypot(x-PD.pos.x,cy-PD.pos.y)>=2)continue;
         ctx.beginPath();
-        ctx.arc(p[0],p[1],R+2.5,0,Math.PI*2);
+        ctx.arc(x,cy,R+2.5,0,Math.PI*2);
         ctx.fillStyle='#a78bfa';ctx.fill();
         ctx.lineWidth=1.5/zoom;ctx.strokeStyle='#0a0b10';ctx.stroke();
       }
@@ -3892,11 +3899,14 @@ function portAt(m){
   let best=null,bd=r;
   for(let i=nodes.length-1;i>=0;i--){
     const n=nodes[i];
-    const pts=[{x:n.x,y:n.y+n.h/2},{x:n.x+n.w,y:n.y+n.h/2}];
-    for(const p of pts){
-      const d=Math.hypot(m.x-p.x,m.y-p.y);
-      if(d<=bd){bd=d;best={node:n,pos:p};}
-    }
+    const cy=n.y+n.h/2;
+    // 先用矩形粗筛，减少大量卡片时的开方运算
+    if(m.y<cy-r||m.y>cy+r)continue;
+    if(m.x<n.x-r||m.x>n.x+n.w+r)continue;
+    let d=Math.hypot(m.x-n.x,m.y-cy);
+    if(d<=bd){bd=d;best={node:n,pos:{x:n.x,y:cy}};}
+    d=Math.hypot(m.x-(n.x+n.w),m.y-cy);
+    if(d<=bd){bd=d;best={node:n,pos:{x:n.x+n.w,y:cy}};}
   }
   return best;
 }
@@ -3999,9 +4009,17 @@ function draw(){
       // 两端都在视口外且不可能相交时跳过
       if((A.x+A.w<cL&&B.x+B.w<cL)||(A.x>cR&&B.x>cR))continue;
       if((A.y+A.h<cT&&B.y+B.h<cT)||(A.y>cB&&B.y>cB))continue;
-      const ap=edgeAnchors(e),c=edgeCurve(ap.a,ap.b);
-      ctx.moveTo(ap.a.x,ap.a.y);
-      ctx.bezierCurveTo(c.c1.x,c.c1.y,c.c2.x,c.c2.y,ap.b.x,ap.b.y);
+      // 内联计算锚点与控制点，避免每条连线产生临时对象
+      const acx=A.x+A.w/2,bcx=B.x+B.w/2;
+      const right=bcx>=acx;
+      const ax=right?A.x+A.w:A.x, ay=A.y+A.h/2;
+      const bx=right?B.x:B.x+B.w, by=B.y+B.h/2;
+      const dx=bx-ax;
+      const dist=Math.hypot(dx,by-ay)||1;
+      const k=Math.min(180,Math.max(45,dist*0.45));
+      const sgn=Math.abs(dx)<1?1:Math.sign(dx);
+      ctx.moveTo(ax,ay);
+      ctx.bezierCurveTo(ax+sgn*k,ay,bx-sgn*k,by,bx,by);
       drewEdge=true;
     }
     if(drewEdge)ctx.stroke();
@@ -4261,14 +4279,24 @@ function navSetView(px,py){
 }
 function startLoop(){
   if(rafId)return;
-  let last=0;
   const loop=t=>{
     rafId=requestAnimationFrame(loop);
-    // 元素较多时把帧率限制在约 30fps，避免持续满帧渲染造成卡顿
-    const heavy=nodes.length>120||edges.length>150;
-    if(heavy&&t-last<32)return;
-    last=t;
-    draw();
+    // 有明确的变更需要立即重绘
+    if(_dirtyFrame){_dirtyFrame=false;_lastPaint=t;draw();return;}
+    // 是否有必须持续动画的内容（生成中遮罩、正在播放的视频、拖拽连线）
+    let busy=false;
+    for(let i=0;i<nodes.length;i++){
+      const n=nodes[i];
+      if(n._genState){busy=true;break;}
+      if(n.isVideo&&n.videoEl&&!n.videoEl.paused&&!n.videoEl.ended&&n.videoEl.readyState>=2){busy=true;break;}
+    }
+    if(portDrag)busy=true;
+    if(busy){_lastPaint=t;draw();return;}
+    // 只有连线流动动画时，降到约 12fps，大幅降低空闲时的渲染占用
+    // 元素很多时干脆不做流动动画，空闲完全停绘
+    const flow=edges.length>0&&edges.length<=80&&nodes.length<=150;
+    if(flow&&t-_lastPaint>=80){_lastPaint=t;draw();}
+    // 否则完全空闲，跳过本帧
   };
   rafId=requestAnimationFrame(loop);
 }
@@ -4335,20 +4363,22 @@ cv.addEventListener('mousedown',e=>{
 cv.addEventListener('mousemove',e=>{
   const sp={x:e.offsetX,y:e.offsetY};
   const m=world(sp.x,sp.y);
-  if(navDown){navSetView(sp.x,sp.y);return;}
-  if(portDrag){portDrag.mx=m.x;portDrag.my=m.y;return;}
+  if(navDown){navSetView(sp.x,sp.y);_dirtyFrame=true;return;}
+  if(portDrag){portDrag.mx=m.x;portDrag.my=m.y;_dirtyFrame=true;return;}
   if(dragNodes&&pressInfo){
     if(!pressInfo.moved&&Math.hypot(sp.x-pressInfo.x,sp.y-pressInfo.y)>3)pressInfo.moved=true;
     if(pressInfo.moved){
       const dx=m.x-pressInfo.world.x,dy=m.y-pressInfo.world.y;
       dragNodes.forEach(d=>{d.n.x=d.ox+dx;d.n.y=d.oy+dy;});
       // 拖动过程中不写盘（存储大时会造成卡顿），松手时统一保存
+      _dirtyFrame=true;
     }
     return;
   }
   if(panStart){
     camX=panStart.oldCamX+(sp.x-panStart.mouseX);
     camY=panStart.oldCamY+(sp.y-panStart.mouseY);
+    _dirtyFrame=true;
     return;
   }
   if(marquee){
@@ -4361,6 +4391,7 @@ cv.addEventListener('mousemove',e=>{
       const box={x:a.x,y:a.y,w:b.x-a.x,h:b.y-a.y};
       marquee.hits=new Set(nodes.filter(n=>rectsIntersect(n,box)));
     }
+    _dirtyFrame=true;
     return;
   }
   if(navHit(sp.x,sp.y)){cv.style.cursor='pointer';return;}
@@ -4540,6 +4571,7 @@ cv.addEventListener('touchmove',e=>{
     camX=mid.x-ts.wmid.x*zoom;
     camY=mid.y-ts.wmid.y*zoom;
     updateZoomText();
+    _dirtyFrame=true;
     return;
   }
   const sp=tSp(e);
@@ -4549,20 +4581,21 @@ cv.addEventListener('touchmove',e=>{
   }
   if(!ts.moved)return;
   const m=world(sp.x,sp.y);
-  if(ts.mode==='nav'){navSetView(sp.x,sp.y);return;}
-  if(ts.mode==='port'){portDrag.mx=m.x;portDrag.my=m.y;return;}
+  if(ts.mode==='nav'){navSetView(sp.x,sp.y);_dirtyFrame=true;return;}
+  if(ts.mode==='port'){portDrag.mx=m.x;portDrag.my=m.y;_dirtyFrame=true;return;}
   if(ts.mode==='drag'){
     if(pressInfo&&!pressInfo.moved)pressInfo.moved=true;
     if(pressInfo&&pressInfo.moved){
       const dx=m.x-pressInfo.world.x,dy=m.y-pressInfo.world.y;
       dragNodes.forEach(dd=>{dd.n.x=dd.ox+dx;dd.n.y=dd.oy+dy;});
-      scheduleSave();
+      _dirtyFrame=true;
     }
     return;
   }
   if(ts.mode==='pan'&&panStart){
     camX=panStart.oldCamX+(sp.x-panStart.mouseX);
     camY=panStart.oldCamY+(sp.y-panStart.mouseY);
+    _dirtyFrame=true;
   }
 },{passive:false});
 function tsFinish(e){
