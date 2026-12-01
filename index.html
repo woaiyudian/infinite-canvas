@@ -372,6 +372,7 @@ body{overflow:hidden;background:#0a0b10;color:#fff;height:100vh;height:100dvh;ov
 </div>
 <div class="ctx-menu" id="ctxMenu"></div>
 <div id="toast"></div>
+<div id="perfHud" style="display:none;position:fixed;top:56px;right:16px;z-index:60;padding:8px 10px;background:rgba(10,11,16,.86);color:#9be7a0;border:1px solid #2d3348;border-radius:8px;font:11px/1.6 Consolas,monospace;white-space:pre;pointer-events:none"></div>
 <div class="wait-mask" id="waitMask">
   <div class="wait-box">
     <div class="wait-spin"></div>
@@ -409,6 +410,36 @@ let rafId=null;
 let _dirtyFrame=true;
 let _lastPaint=0;
 function requestDraw(){_dirtyFrame=true;}
+// ---- 性能诊断面板（按 F9 开关，不影响正常绘制）----
+let _perfOn=false;
+const _perf={f:0,n:0,ms:0,mx:0,v:0,acc:0,gap:0,prev:0,syncMs:0};
+function togglePerfHud(){
+  _perfOn=!_perfOn;
+  const el=document.getElementById('perfHud');
+  el.style.display=_perfOn?'block':'none';
+  if(_perfOn){el.textContent='测量中…';_perf.acc=performance.now();_perf.f=0;_perf.n=0;_perf.ms=0;_perf.mx=0;}
+}
+addEventListener('keydown',e=>{if(e.key==='F9'){e.preventDefault();togglePerfHud();}});
+function _perfTick(now){
+  if(!_perfOn)return;
+  _perf.f++;
+  // 帧间隔：>100ms 说明主线程被别的事情阻塞（写备份/序列化/GC）
+  if(_perf.prev){const gap=now-_perf.prev;if(gap>_perf.gap)_perf.gap=gap;}
+  _perf.prev=now;
+  if(now-_perf.acc<1000)return;
+  let vids=0;
+  for(let i=0;i<nodes.length;i++){const n=nodes[i];if(n.isVideo&&n.videoEl&&!n.videoEl.paused)vids++;}
+  let mem='';
+  if(performance.memory)mem=' · JS堆 '+Math.round(performance.memory.usedJSHeapSize/1048576)+'MB';
+  const syncState=!syncHandle?'未连接':(syncing?'写入中…':'已连接');
+  document.getElementById('perfHud').textContent=
+    '绘制 '+_perf.n+'次/s'+( _perf.n?(' · 均'+(_perf.ms/_perf.n).toFixed(1)+'ms 峰'+_perf.mx.toFixed(1)+'ms'):'')+
+    '\nrAF '+_perf.f+'/s · 最长帧间隔 '+Math.round(_perf.gap)+'ms'+
+    '\n节点 '+nodes.length+' · 可见 '+_perf.v+' · 连线 '+edges.length+
+    '\n备份 '+syncState+(_perf.syncMs?(' · 上次耗时 '+Math.round(_perf.syncMs)+'ms'):'')+
+    (vids?('\n播放中视频 '+vids):'')+mem;
+  _perf.f=0;_perf.n=0;_perf.ms=0;_perf.mx=0;_perf.gap=0;_perf.acc=now;
+}
 let connectPendingNode=null;
 let portDrag=null;
 let navDown=false;
@@ -1647,6 +1678,7 @@ async function writeAllToFolder(p,force){
 async function trySync(manual){
   if(!syncHandle||syncing)return;
   syncing=true;
+  const _pfT=performance.now();
   try{
     // 写入前先确认权限（权限可能过期）
     const permOk=await ensureSyncPerm(!manual);
@@ -1680,7 +1712,7 @@ async function trySync(manual){
     }else if(manual){
       toast('保存出错：'+(e.message||e.name));
     }
-  }finally{syncing=false;}
+  }finally{syncing=false;_perf.syncMs=performance.now()-_pfT;}
 }
 function scheduleSync(){
   if(!syncHandle)return;
@@ -4022,6 +4054,7 @@ function getTitleLayout(n){
   return c;
 }
 function draw(){
+  const _pfT0=_perfOn?performance.now():0;
   ctx.setTransform(1,0,0,1,0,0);
   ctx.fillStyle='#0a0b10';
   ctx.fillRect(0,0,W,H);
@@ -4052,6 +4085,7 @@ function draw(){
     if(n.x+n.w<cL||n.x>cR||n.y+n.h<cT||n.y>cB)continue;
     vNodes.push(n);
   }
+  if(_perfOn)_perf.v=vNodes.length;
   // 连线过多时关闭流动动画，减少每帧重绘
   const flowOn=edges.length<=80;
   const edgeFlow=flowOn?((performance.now()/45)%13):0;
@@ -4281,6 +4315,7 @@ function draw(){
     ctx.fillText('连线模式：已选起点「'+connectPendingNode.title+'」，点击或右键另一个节点完成连线（Esc 取消）',14,72);
     ctx.restore();
   }
+  if(_pfT0){const _d=performance.now()-_pfT0;_perf.n++;_perf.ms+=_d;if(_d>_perf.mx)_perf.mx=_d;}
 }
 // ---- 迷你导航图（左下角）----
 function navRect(){
@@ -4342,6 +4377,7 @@ function startLoop(){
   if(rafId)return;
   const loop=t=>{
     rafId=requestAnimationFrame(loop);
+    _perfTick(t);
     // 有明确的变更需要立即重绘
     if(_dirtyFrame){_dirtyFrame=false;_lastPaint=t;draw();return;}
     // 是否有必须持续动画的内容（生成中遮罩、正在播放的视频、拖拽连线）
