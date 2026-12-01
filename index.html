@@ -151,6 +151,7 @@ body{overflow:hidden;background:#0a0b10;color:#fff;height:100vh;height:100dvh;ov
       <div class="tool-more-item" onclick="exportPNG();toggleToolMore()">📸 导出画布截图</div>
       <div class="tool-more-item" onclick="exportJSON();toggleToolMore()">💾 导出项目文件</div>
       <div class="tool-more-item" onclick="importJSON();toggleToolMore()">📂 导入项目文件</div>
+      <div class="tool-more-item" onclick="openRecoverModal();toggleToolMore()">♻️ 从备份恢复项目</div>
       <div class="tool-more-item" onclick="syncBtnClick();toggleToolMore()">🔄 数据文件夹同步</div>
     </div>
   </div>
@@ -410,6 +411,9 @@ let rafId=null;
 let _dirtyFrame=true;
 let _lastPaint=0;
 function requestDraw(){_dirtyFrame=true;}
+// 安全模式：网址后加 ?safe=1 打开，跳过同步文件夹/自动备份/聊天历史，
+// 用于判断卡顿是否由备份链路（素材转 base64 + 巨量 JSON 序列化）引起
+const SAFE_MODE=/[?&]safe=1/.test(location.search);
 // ---- 性能诊断面板（按 F9 开关，不影响正常绘制）----
 let _perfOn=false;
 const _perf={f:0,n:0,ms:0,mx:0,v:0,acc:0,gap:0,prev:0,syncMs:0};
@@ -1676,7 +1680,7 @@ async function writeAllToFolder(p,force){
   return n;
 }
 async function trySync(manual){
-  if(!syncHandle||syncing)return;
+  if(SAFE_MODE||!syncHandle||syncing)return;
   syncing=true;
   const _pfT=performance.now();
   try{
@@ -1762,7 +1766,9 @@ function syncBtnClick(){
     openRecoverModal();
   }
 }
-// 扫描文件夹里的备份 json（只取前 40 个）
+// 扫描文件夹里的备份 json
+// 只读取每个文件开头 4KB 提取项目名，完整内容等用户点“恢复”时再解析。
+// 备份里内嵌了 base64 素材，几十个文件整份 JSON.parse 会把主线程阻塞到页面假死。
 async function scanFolderBackups(){
   const list=[];
   if(!syncHandle)return list;
@@ -1777,10 +1783,11 @@ async function scanFolderBackups(){
         const f=await entry.getFile();
         // 文件太小（<50字节）很可能是损坏的
         if(f.size<50){broken++;continue;}
-        const txt=await f.text();
-        const d=JSON.parse(txt);
-        if(!d||!Array.isArray(d.nodes)){broken++;continue;}
-        list.push({rec:d,file:f.name,size:f.size,mtime:f.lastModified,nfiles:d._files?Object.keys(d._files).length:0,nodes:d.nodes.length});
+        const head=await f.slice(0,4096).text();
+        let nm='';
+        const mn=head.match(/"name"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+        if(mn){try{nm=JSON.parse('"'+mn[1]+'"');}catch(e2){nm=mn[1];}}
+        list.push({f,file:f.name,size:f.size,mtime:f.lastModified,name:nm,rec:null});
       }catch(e){broken++;}
     }
   }catch(e){}
@@ -1849,22 +1856,30 @@ async function renderRecoverBody(){
   const local=loadProjects();
   const localNames=new Set(Object.values(local).map(x=>x.name||''));
   box.innerHTML=recs.map((r,i)=>{
-    const nm=r.rec.name||r.file.replace(/\.json$/i,'');
+    const nm=(r.rec&&r.rec.name)||r.name||r.file.replace(/\.json$/i,'');
     const dup=localNames.has(nm)?'<span style="color:#fbbf24">（本机已有同名）</span>':'';
     return '<div style="display:flex;align-items:center;gap:8px;padding:7px 4px;border-bottom:1px solid #22283b">'+
       '<div style="flex:1;min-width:0">'+
       '<div style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">📄 '+nm+' '+dup+'</div>'+
-      '<div style="font-size:11px;color:#8892ab">'+(r.rec.nodes||[]).length+' 个节点 · 内嵌素材 '+(r.nfiles||0)+' 个'+(r.nfiles?'':'⚠')+' · '+fmtTime(r.mtime)+'</div></div>'+
+      '<div style="font-size:11px;color:#8892ab">'+fmtSize(r.size||0)+' · '+fmtTime(r.mtime)+'</div></div>'+
       '<button class="btn-secondary" style="font-size:12px;padding:5px 8px" onclick="recoverPick('+i+',\'new\')">恢复为新项目</button>'+
       '<button class="btn-secondary" style="font-size:12px;padding:5px 8px" onclick="recoverPick('+i+',\'current\')">覆盖当前</button>'+
       '</div>';
   }).join('');
 }
-function recoverPick(i,mode){
+async function recoverPick(i,mode){
   const r=window._rcvRecs&&window._rcvRecs[i];
   if(!r)return;
   document.getElementById('recoverModal').style.display='none';
-  if(mode==='current'&&!confirm('将用备份「'+(r.rec.name||r.file)+'」覆盖当前项目（当前内容会被替换），继续？'))return;
+  if(mode==='current'&&!confirm('将用备份「'+((r.rec&&r.rec.name)||r.name||r.file)+'」覆盖当前项目（当前内容会被替换），继续？'))return;
+  // 完整解析只在这一步做（用户已明确选择），避免扫描阶段卡死页面
+  if(!r.rec){
+    try{
+      const d=JSON.parse(await r.f.text());
+      if(!d||!Array.isArray(d.nodes))return toast('该备份文件已损坏或不是画布备份');
+      r.rec=d;
+    }catch(e){return toast('读取备份失败：'+(e.message||e));}
+  }
   recoverApply(Object.assign({},r.rec,{recName:r.file.replace(/\.json$/i,'')}),mode);
 }
 async function recoverFileInput(ev){
@@ -4824,7 +4839,7 @@ if(window.visualViewport){
   refreshTopBar();
   updateZoomText();
   applySettings();
-  const sh=await ensureSyncPerm(true);
+  const sh=SAFE_MODE?null:await ensureSyncPerm(true);
   if(sh){
     applySettings();
     loadChatHistory().then(()=>{
@@ -4835,11 +4850,14 @@ if(window.visualViewport){
     // 没有同步文件夹也尝试恢复（localStorage 里可能有）
     restoreChatGenTask();
   }
+  if(SAFE_MODE){togglePerfHud();toast('⚠ 安全模式：已跳过同步/备份/聊天历史');}
   const last=localStorage.getItem('pavo_last');
   const projs=loadProjects();
   if(last&&projs[last])loadProject(last);
   else newProject();
-  openRecoverModal();
+  // 仅当本机一个项目都没有时才自动弹出恢复窗口
+  // （之前每次刷新都弹，会去扫描数据文件夹，数据多时启动即卡死）
+  if(!Object.keys(projs).length)openRecoverModal();
   startLoop();
   // 点击画布/空白处关闭更多菜单
   document.addEventListener('mousedown',e=>{
