@@ -2554,9 +2554,10 @@ async function runAI(){
     prompt:fullPrompt,
     mode:videoMode,
     seconds:String(sec),
-    size:"720P",
-    aspect_ratio:ratio
+    size:"720P"
   };
+  // aspect_ratio 只能用于纯文字模式；keyframe 下宽高比跟随输入图片，带上会直接 400
+  if(videoMode==="text")payload.aspect_ratio=ratio;
   // keyframe：first_frame / last_frame 是 URL 字符串
   if(refUrls.length){
     payload.first_frame=refUrls[0];
