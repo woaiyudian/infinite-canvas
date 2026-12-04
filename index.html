@@ -717,9 +717,9 @@ function wakeVideo(node){
 }
 let _snapSaveTimer=null;
 function captureVideoSnap(node){
-  if(!node.videoEl)return;
+  if(!node.videoEl)return false;
   const v=node.videoEl;
-  if(v.readyState<2||!v.videoWidth)return;
+  if(v.readyState<2||!v.videoWidth)return false;
   // 缩略图按最大 360px 保存，减少显存/内存占用与每帧绘制开销
   const maxDim=360;
   const sc=Math.min(1,maxDim/Math.max(v.videoWidth,v.videoHeight));
@@ -729,6 +729,21 @@ function captureVideoSnap(node){
   const cc=c.getContext('2d');
   try{
     cc.drawImage(v,0,0,c.width,c.height);
+    // 首帧常常还没解码完，抓到的是全黑图：同源视频可以读像素，检测到偏黑就往后跳一点重抓
+    let dark=false;
+    try{
+      const px=cc.getImageData(0,0,c.width,c.height).data;
+      let sum=0,cnt=0;
+      for(let i=0;i<px.length;i+=4*97){sum+=px[i]+px[i+1]+px[i+2];cnt++;}
+      dark=cnt>0&&(sum/cnt)<16;
+    }catch(e){/* 跨域视频读不到像素，跳过检测 */}
+    if(dark&&isFinite(v.duration)&&v.duration>0){
+      node._snapTry=(node._snapTry||0)+1;
+      if(node._snapTry<=3){
+        try{v.currentTime=Math.min(v.duration-0.05,0.12*node._snapTry+0.03);return;}catch(e){}
+      }
+    }
+    node._snapTry=0;
     node.videoSnap=c;
     // 缓存 base64，避免每次保存项目都重新编码（视频多时编码非常耗时）
     try{node._snapB64=c.toDataURL('image/jpeg',0.82);}catch(e){node._snapB64=null;}
@@ -738,7 +753,8 @@ function captureVideoSnap(node){
     // 有了快照后延迟保存项目（防抖），刷新后立即有缩略图
     if(_snapSaveTimer)clearTimeout(_snapSaveTimer);
     _snapSaveTimer=setTimeout(()=>{saveProjects();_snapSaveTimer=null;},1000);
-  }catch(e){}
+    return true;
+  }catch(e){return false;}
 }
 // 释放 video 元素（保留快照与 _objectUrl，需要时可用 ensureVideoEl 重建）
 function releaseVideoEl(node){
@@ -2821,8 +2837,16 @@ function doSubmitVideo(payload,ctl,initialQueueFails,item){
       pendingTarget=null;
       let localSrc=url,localFid=null;
       try{
-        const blob=await fetch(url).then(r=>r.blob());
-        if(blob&&blob.size>0){
+        // 结果地址若就是接口域名，必须带鉴权头下载；否则 video 标签拿到 401，
+        // 视频永远加载不出来，首帧自然抓不到，也无法存成本地 blob。
+        let uh='',ah='';
+        try{uh=new URL(url).host;}catch(e){}
+        try{ah=new URL(API_BASE).host;}catch(e){}
+        const opts=(uh&&ah&&uh===ah)?{headers:{"Authorization":"Bearer "+API_KEY}}:undefined;
+        const r=await fetch(url,opts);
+        const blob=await r.blob();
+        // 401/404 会返回 HTML 错误页，别把错误页当视频存进去
+        if(blob&&blob.size>0&&!(blob.type&&blob.type.indexOf('text/')===0)){
           localFid='ai_'+Date.now()+'_'+Math.random().toString(36).slice(2,8);
           await fileDB.put(localFid,blob);
           localSrc=URL.createObjectURL(blob);
@@ -4005,8 +4029,8 @@ function attachVideo(n,v){
   function trySnap(){
     if(snapCaptured)return;
     if(v.readyState>=2&&v.videoWidth>0){
-      captureVideoSnap(n);
-      snapCaptured=true;
+      // 只有真正写入快照才算完成；黑帧会触发重新 seek，之后还要再抓
+      if(captureVideoSnap(n))snapCaptured=true;
     }
   }
   v.addEventListener('loadedmetadata',()=>{
@@ -4030,6 +4054,7 @@ function attachVideo(n,v){
   setTimeout(()=>{
     if(!snapCaptured&&v.readyState>=2)trySnap();
   },2000);
+  n._snapTry=0;
   n.videoEl=v;
 }
 // 端口命中：世界坐标下找半径内最近的圆点
